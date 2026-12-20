@@ -4,6 +4,7 @@ use sentinel_core_types::{ActionKind, ActionPill, SpeechBubble};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
+use std::path::PathBuf;
 
 #[cfg(windows)]
 mod tray;
@@ -36,9 +37,33 @@ struct SentinelPalApp {
     mic_sender: Sender<String>,
     mic_receiver: Receiver<String>,
     mic_running: bool,
+    tutorial_open: bool,
+    tutorial_step: usize,
 }
 
 impl SentinelPalApp {
+    fn tutorial_complete_path() -> PathBuf {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        base.join("SentinelPal").join("tutorial.complete")
+    }
+
+    fn tutorial_has_completed() -> bool {
+        Self::tutorial_complete_path().is_file()
+    }
+
+    fn complete_tutorial(&self) -> bool {
+        let path = Self::tutorial_complete_path();
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return false;
+            }
+        }
+        std::fs::write(path, "completed\n").is_ok()
+    }
+
     fn demo_bubble() -> SpeechBubble {
         SpeechBubble {
             diagnosis: "The SSH session appears to be healthy; first verify DNS and the listening socket.".into(),
@@ -84,6 +109,8 @@ impl SentinelPalApp {
             mic_sender,
             mic_receiver,
             mic_running: false,
+            tutorial_open: !Self::tutorial_has_completed(),
+            tutorial_step: 0,
         }
     }
 
@@ -254,7 +281,8 @@ impl eframe::App for SentinelPalApp {
             self.watching_until = None;
         }
         if let Some(_) = self.bubble.as_ref() {
-            if !self.pinned
+            if !self.tutorial_open
+                && !self.pinned
                 && !self.bubble_hovered
                 && self.bubble_open_at.elapsed() >= Duration::from_secs(12)
             {
@@ -265,7 +293,8 @@ impl eframe::App for SentinelPalApp {
             }
         }
 
-        if self.bubble.is_none()
+        if !self.tutorial_open
+            && self.bubble.is_none()
             && self
                 .bubble_closed_at
                 .is_some_and(|closed| now.duration_since(closed) >= Duration::from_secs(5))
@@ -392,6 +421,75 @@ impl eframe::App for SentinelPalApp {
                 }
             });
         });
+
+        if self.tutorial_open {
+            let steps = [
+                (
+                    "Welcome to SentinelPal",
+                    "SentinelPal is a desktop companion for sysadmin and technical-support work.",
+                    "It watches only when you ask it to and stays near the active window.",
+                ),
+                (
+                    "Move and control it",
+                    "Drag the SentinelPal title bar to move the companion.",
+                    "Use _ to minimize and × to close. The tray and restore controls remain available.",
+                ),
+                (
+                    "Talk or type",
+                    "Use the follow-up field to give basic instructions.",
+                    "Try help, restore, move left, pin, or unpin. On Windows, Mic uses local speech recognition.",
+                ),
+                (
+                    "Use triage actions",
+                    "The speech bubble provides a diagnosis and one-click actions.",
+                    "Copy commands are copied instead of executed. Mutating commands are marked with caution.",
+                ),
+                (
+                    "Ready?",
+                    "You can finish the walkthrough now or skip it.",
+                    "SentinelPal respects its sensitive-window and RAM-only capture privacy defaults.",
+                ),
+            ];
+            let (title, intro, detail) = steps[self.tutorial_step];
+            let is_last = self.tutorial_step + 1 == steps.len();
+
+            egui::Window::new(title)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(390.0);
+                    ui.label(egui::RichText::new(intro).strong());
+                    ui.add_space(8.0);
+                    ui.label(detail);
+                    ui.add_space(12.0);
+                    ui.label(format!(
+                        "Step {} of {}",
+                        self.tutorial_step + 1,
+                        steps.len()
+                    ));
+
+                    ui.horizontal(|ui| {
+                        if ui.button("Skip").clicked() {
+                            let _ = self.complete_tutorial();
+                            self.tutorial_open = false;
+                        }
+                        if self.tutorial_step > 0 && ui.button("Back").clicked() {
+                            self.tutorial_step -= 1;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if is_last {
+                                if ui.button("Finish").clicked() {
+                                    let _ = self.complete_tutorial();
+                                    self.tutorial_open = false;
+                                }
+                            } else if ui.button("Next").clicked() {
+                                self.tutorial_step += 1;
+                            }
+                        });
+                    });
+                });
+        }
 
         ctx.request_repaint();
     }

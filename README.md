@@ -53,6 +53,13 @@ Users can type basic instructions in the follow-up field, including `help`,
 On Windows, the Mic button uses the local Windows Speech Recognition engine when
 available, and responses can be spoken through Windows Speech Synthesis.
 
+## First-run walkthrough
+
+SentinelPal shows a five-step tutorial on first launch. Completion or skip is
+stored in the user-local application data directory, so subsequent launches do
+not repeat the walkthrough. Delete
+`%LOCALAPPDATA%\SentinelPal\tutorial.complete` to show it again.
+
 ## Phase 5 hardening and packaging
 
 Sensitive-window blocking is available from `sentinel-sysadmin-engine`
