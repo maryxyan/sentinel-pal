@@ -5,10 +5,14 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod windows_active;
+
+#[cfg(not(windows))]
+mod windows_active;
 
 #[derive(Clone, Copy, PartialEq)]
 enum CompanionState {
-    Idle,
     Watching,
     Thinking,
     Speaking,
@@ -21,6 +25,10 @@ struct SentinelPalApp {
     pinned: bool,
     state: CompanionState,
     watching_until: Option<Instant>,
+    phase_until: Instant,
+    bubble_closed_at: Option<Instant>,
+    last_window_poll: Instant,
+    last_active_window: Option<isize>,
     copied_action: Option<usize>,
     follow_up: String,
 }
@@ -61,6 +69,10 @@ impl SentinelPalApp {
             pinned: false,
             state: CompanionState::Watching,
             watching_until: Some(Instant::now() + Duration::from_secs(1)),
+            phase_until: Instant::now() + Duration::from_secs(1),
+            bubble_closed_at: None,
+            last_window_poll: Instant::now(),
+            last_active_window: None,
             copied_action: None,
             follow_up: String::new(),
         }
@@ -86,7 +98,6 @@ impl SentinelPalApp {
         }
 
         let status = match self.state {
-            CompanionState::Idle => ("IDLE", egui::Color32::LIGHT_GRAY),
             CompanionState::Watching => ("WATCH", egui::Color32::from_rgb(80, 220, 120)),
             CompanionState::Thinking => ("THINK", egui::Color32::from_rgb(240, 190, 70)),
             CompanionState::Speaking => ("SPEAK", egui::Color32::from_rgb(90, 160, 220)),
@@ -111,10 +122,25 @@ impl SentinelPalApp {
 
 impl eframe::App for SentinelPalApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+
+        if now >= self.phase_until {
+            self.state = match self.state {
+                CompanionState::Watching => CompanionState::Speaking,
+                CompanionState::Speaking => CompanionState::Watching,
+                CompanionState::Thinking => CompanionState::Speaking,
+            };
+            self.phase_until = now
+                + if self.state == CompanionState::Watching {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(4)
+                };
+        }
+
         if self.state == CompanionState::Watching
             && self.watching_until.is_some_and(|until| Instant::now() >= until)
         {
-            self.state = CompanionState::Speaking;
             self.watching_until = None;
         }
         if let Some(_) = self.bubble.as_ref() {
@@ -123,7 +149,36 @@ impl eframe::App for SentinelPalApp {
                 && self.bubble_open_at.elapsed() >= Duration::from_secs(12)
             {
                 self.bubble = None;
-                self.state = CompanionState::Idle;
+                self.bubble_closed_at = Some(now);
+                self.state = CompanionState::Watching;
+                self.phase_until = now + Duration::from_secs(1);
+            }
+        }
+
+        if self.bubble.is_none()
+            && self
+                .bubble_closed_at
+                .is_some_and(|closed| now.duration_since(closed) >= Duration::from_secs(5))
+        {
+            self.bubble = Some(Self::demo_bubble());
+            self.bubble_open_at = now;
+            self.bubble_closed_at = None;
+            self.state = CompanionState::Speaking;
+            self.phase_until = now + Duration::from_secs(4);
+        }
+
+        #[cfg(windows)]
+        if now.duration_since(self.last_window_poll) >= Duration::from_millis(250) {
+            self.last_window_poll = now;
+            if let Some((window, rect)) = windows_active::foreground_window_rect("SentinelPal") {
+                if self.last_active_window != Some(window) {
+                    self.last_active_window = Some(window);
+                    let overlay_width = 560.0_f32;
+                    let x = (rect.right as f32 - overlay_width - 24.0)
+                        .max(rect.left as f32 + 24.0);
+                    let y = (rect.top as f32 + 24.0).max(0.0);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                }
             }
         }
 
@@ -147,7 +202,9 @@ impl eframe::App for SentinelPalApp {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("x").clicked() {
                                         self.bubble = None;
-                                        self.state = CompanionState::Idle;
+                                        self.bubble_closed_at = Some(now);
+                                        self.state = CompanionState::Watching;
+                                        self.phase_until = now + Duration::from_secs(1);
                                     }
                                     if ui.small_button(if self.pinned { "Unpin" } else { "Pin" }).clicked() {
                                         self.pinned = !self.pinned;
@@ -169,6 +226,7 @@ impl eframe::App for SentinelPalApp {
                                     if ui.button(text).clicked() {
                                         if action.kind == ActionKind::DeepFollowUp {
                                             self.state = CompanionState::Thinking;
+                                            self.phase_until = now + Duration::from_secs(3);
                                         } else if self.copy_text(&action.payload) {
                                             self.copied_action = Some(index);
                                         }
@@ -188,6 +246,7 @@ impl eframe::App for SentinelPalApp {
                                 {
                                     if !self.follow_up.trim().is_empty() {
                                         self.state = CompanionState::Thinking;
+                                        self.phase_until = now + Duration::from_secs(3);
                                         self.follow_up.clear();
                                     }
                                 }

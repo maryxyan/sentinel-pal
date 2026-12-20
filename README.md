@@ -40,6 +40,11 @@ clipboard copy feedback, pin/close controls, follow-up input, and companion stat
 Platform-specific per-region click-through and exact focus-window gaze anchoring remain
 platform integration work.
 
+On Windows, the overlay follows foreground-window changes by repositioning beside
+the active window. Its companion state cycles between watching and speaking instead
+of remaining permanently idle; if the bubble closes or collapses, it reopens after
+a short inactive period.
+
 ## Phase 5 hardening and packaging
 
 Sensitive-window blocking is available from `sentinel-sysadmin-engine`
