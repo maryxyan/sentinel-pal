@@ -1,0 +1,58 @@
+# SentinelPal
+
+SentinelPal is a cross-platform Rust AI desktop companion for system administrators and technical support engineers.
+
+This MVP workspace is an implementation scaffold: platform-specific capture and overlay code is isolated behind shared traits, and the default build is cross-platform by crate.
+
+## Workspace
+
+- `core-types`: shared DTOs
+- `platform-api`: platform-neutral traits
+- `platform-win`: Windows 11 implementation
+- `platform-linux`: Linux implementation
+- `vision-pipe`: image preparation and pre-API redaction
+- `llm-client`: OpenAI-compatible API client
+- `sysadmin-engine`: context classification and command safety
+- `overlay-app`: desktop overlay
+- `sentinelctl`: local CLI trigger
+
+## Build
+
+Install Rust, then run:
+
+```sh
+cargo check --workspace
+cargo run -p sentinelctl -- dump-context
+```
+
+Platform implementations are intentionally stubs until OS integrations are wired.
+
+## Phase 4 overlay
+
+Run the MVP overlay scaffold with:
+
+```sh
+cargo run -p sentinel-overlay-app
+```
+
+The overlay demonstrates the transparent companion surface, speech bubble, action pills,
+clipboard copy feedback, pin/close controls, follow-up input, and companion states.
+Platform-specific per-region click-through and exact focus-window gaze anchoring remain
+platform integration work.
+
+## Phase 5 hardening and packaging
+
+Sensitive-window blocking is available from `sentinel-sysadmin-engine`
+(`is_blocked_window_title`) and returns `"Paused (Sensitive Window)"` guidance.
+Capture configuration defaults to `persist_screenshots = false`; capture frames
+should remain in RAM and be discarded after the request completes.
+
+Packaging assets are under [packaging](packaging):
+
+- Ubuntu desktop entry and user systemd unit
+- `cargo-deb` package metadata
+- `cargo-wix` Windows MSI configuration and instructions
+
+The Windows tray menu scaffold creates Watch Now, Pause Privacy, Switch API
+Profile, and Quit entries. Their application actions are not yet wired to the
+overlay event loop.

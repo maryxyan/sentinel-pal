@@ -1,0 +1,26 @@
+[package]
+name = "sentinel-overlay-app"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arboard.workspace = true
+eframe = "0.29"
+sentinel-core-types = { path = "../core-types" }
+
+[target.'cfg(windows)'.dependencies]
+anyhow.workspace = true
+tray-icon = "0.14"
+
+[package.metadata.deb]
+maintainer = "SentinelPal Contributors"
+copyright = "2026, SentinelPal Contributors"
+license-file = ["../../LICENSE", "0"]
+depends = "$auto"
+section = "utility"
+priority = "optional"
+assets = [
+    ["target/release/sentinel-overlay-app", "usr/bin/sentinel-pal", "755"],
+    ["../../packaging/linux/sentinel-pal.desktop", "usr/share/applications/sentinel-pal.desktop", "644"],
+]

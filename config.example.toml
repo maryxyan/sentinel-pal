@@ -1,0 +1,15 @@
+[model]
+base_url = "http://localhost:11434/v1"
+api_key = ""
+fast_model = "qwen2-vl:7b"
+deep_model = "llama3.3:70b"
+
+[capture]
+watch_hotkey = "Alt+Space"
+linux_fallback_hotkey = "Super+Shift+W"
+max_image_width = 1440
+
+[privacy]
+blocked_window_titles = ["1Password", "Bitwarden", "KeePassXC"]
+persist_screenshots = false
+pause_sensitive_windows = true

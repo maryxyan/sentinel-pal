@@ -1,0 +1,10 @@
+[Unit]
+Description=SentinelPal desktop companion
+PartOf=graphical-session.target
+
+[Service]
+ExecStart=/usr/bin/sentinel-pal
+Restart=on-failure
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=SentinelPal
+Comment=AI desktop companion for sysadmin and technical support
+Exec=sentinel-pal
+Terminal=false
+Categories=Utility;System;
