@@ -7,3 +7,9 @@ license.workspace = true
 [dependencies]
 sentinel-core-types = { path = "../core-types" }
 sentinel-platform-api = { path = "../platform-api" }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+] }
+arboard.workspace = true
+sentinel-sysadmin-engine = { path = "../sysadmin-engine" }

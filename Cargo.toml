@@ -1,6 +1,11 @@
 [workspace]
 members = [
     "crates/core-types",
+    "crates/preflight",
+    "crates/incident-memory",
+    "crates/orchestrator",
+    "crates/mcp-server",
+    "crates/webhooks",
     "crates/platform-api",
     "crates/platform-win",
     "crates/platform-linux",
@@ -24,3 +29,5 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+regex = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }

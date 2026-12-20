@@ -12,6 +12,8 @@ struct Cli {
 enum Command {
     Watch,
     DumpContext,
+    Preflight { context: String },
+    Digest,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -29,6 +31,18 @@ fn main() -> anyhow::Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&context)?);
         }
+        Command::Preflight { context } => {
+            let report = tokio_runtime()?.block_on(sentinel_preflight::run(&context))?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Command::Digest => {
+            let memory = sentinel_incident_memory::IncidentMemory::open_default()?;
+            print!("{}", memory.shift_digest()?);
+        }
     }
     Ok(())
+}
+
+fn tokio_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Runtime::new()?)
 }

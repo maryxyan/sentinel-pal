@@ -13,3 +13,6 @@ anyhow.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 sentinel-core-types = { path = "../../crates/core-types" }
+sentinel-preflight = { path = "../../crates/preflight" }
+sentinel-incident-memory = { path = "../../crates/incident-memory" }
+tokio.workspace = true

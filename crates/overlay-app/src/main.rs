@@ -39,6 +39,10 @@ struct SentinelPalApp {
     mic_running: bool,
     tutorial_open: bool,
     tutorial_step: usize,
+    watchlist: Vec<String>,
+    sidecar_open: bool,
+    fast_model: bool,
+    digest_open: bool,
 }
 
 impl SentinelPalApp {
@@ -111,6 +115,10 @@ impl SentinelPalApp {
             mic_running: false,
             tutorial_open: !Self::tutorial_has_completed(),
             tutorial_step: 0,
+            watchlist: Vec::new(),
+            sidecar_open: false,
+            fast_model: true,
+            digest_open: false,
         }
     }
 
@@ -374,6 +382,20 @@ impl eframe::App for SentinelPalApp {
                             ui.add_space(6.0);
                             ui.label(&bubble.diagnosis);
                             ui.label(egui::RichText::new(format!("Confidence {:.0}%", bubble.confidence * 100.0)).small());
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut self.fast_model, "Fast model");
+                                if ui.button(if self.sidecar_open { "Close sidecar" } else { "Watchlist sidecar" }).clicked() {
+                                    self.sidecar_open = !self.sidecar_open;
+                                }
+                                if ui.button("Shift digest").clicked() {
+                                    self.digest_open = !self.digest_open;
+                                }
+                            });
+                            if self.fast_model {
+                                ui.label(egui::RichText::new("Fast route: lower estimated cost/latency").small());
+                            } else {
+                                ui.label(egui::RichText::new("Deep route: explicit heavy-model analysis").small().color(egui::Color32::from_rgb(240,190,70)));
+                            }
                             ui.separator();
 
                             ui.horizontal_wrapped(|ui| {
@@ -417,6 +439,33 @@ impl eframe::App for SentinelPalApp {
                                     self.start_microphone();
                                 }
                             });
+                        });
+                }
+
+                if self.sidecar_open {
+                    egui::Window::new("Watchlist Sidecar")
+                        .collapsible(false)
+                        .default_pos([820.0, 80.0])
+                        .show(ctx, |ui| {
+                            ui.label("Pinned contexts to compare on re-watch:");
+                            for window in &self.watchlist {
+                                ui.label(window);
+                            }
+                            if ui.button("Pin current context").clicked() {
+                                self.watchlist.push("Current active window".to_string());
+                            }
+                            if ui.button("Clear").clicked() {
+                                self.watchlist.clear();
+                            }
+                        });
+                }
+                if self.digest_open {
+                    egui::Window::new("Shift Digest")
+                        .collapsible(false)
+                        .default_pos([820.0, 300.0])
+                        .show(ctx, |ui| {
+                            ui.label("Generate with: sentinelctl digest");
+                            ui.label("The SQLite incident bundle export is Markdown-compatible.");
                         });
                 }
             });

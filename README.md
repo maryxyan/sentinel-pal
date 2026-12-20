@@ -13,8 +13,31 @@ This MVP workspace is an implementation scaffold: platform-specific capture and 
 - `vision-pipe`: image preparation and pre-API redaction
 - `llm-client`: OpenAI-compatible API client
 - `sysadmin-engine`: context classification and command safety
+- `preflight`: bounded DNS/MX/TXT and certificate checks for incident context
+- `incident-memory`: opt-in local SQLite incident and resolution history
+- `orchestrator`: rolling capture hashes, command previews, and escalation notes
+- `mcp-server`: official `rmcp` stdio MCP tools for desktop context and incident search
+- `webhooks`: allowlisted HTTPS webhook delivery with HMAC signatures
 - `overlay-app`: desktop overlay
 - `sentinelctl`: local CLI trigger
+
+Additional workspace utilities:
+
+- `cargo run -p sentinelctl -- preflight "mail.example.com returned 421"`
+- `cargo run -p sentinelctl -- digest`
+- `cargo run -p sentinel-mcp-server`
+
+The Windows platform module reads the foreground window title/rect and clipboard;
+Linux performs best-effort X11 capture with `xdotool` and clipboard integration.
+Wayland requires a desktop-specific portal implementation and is not falsely
+reported as implemented. Command execution remains copy-only; mutating actions
+need explicit confirmation in the application integration.
+
+The `preflight` and `incident-memory` crates are reusable building blocks and are
+not yet connected to the overlay event loop. Pre-flight checks are read-only,
+limited to five extracted targets, and certificate/DNS failures are returned as
+evidence rather than inferred diagnoses. Incident history is stored under the
+platform local application-data directory in `sentinel-pal/history.db`.
 
 ## Build
 

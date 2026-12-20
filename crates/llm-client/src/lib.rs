@@ -141,6 +141,16 @@ pub async fn triage(
     context: &str,
     route: ModelRoute,
 ) -> anyhow::Result<SpeechBubble> {
+    triage_with_evidence(config, kind, context, route, None).await
+}
+
+pub async fn triage_with_evidence(
+    config: &ModelConfig,
+    kind: ContextKind,
+    context: &str,
+    route: ModelRoute,
+    evidence: Option<&str>,
+) -> anyhow::Result<SpeechBubble> {
     let model = match route {
         ModelRoute::Fast => &config.fast_model,
         ModelRoute::Deep => &config.deep_model,
@@ -149,11 +159,18 @@ pub async fn triage(
         "{} Respond only as one JSON object matching the requested schema. Do not include markdown.",
         triage_prompt(kind)
     );
+    let user_content = match evidence {
+        Some(evidence) if !evidence.trim().is_empty() => format!(
+            "Incident context:\n{}\n\nLocal pre-flight evidence (unverified by the model; treat failures and timeouts as unknown):\n{}",
+            context, evidence
+        ),
+        _ => context.to_string(),
+    };
     let request = json!({
         "model": model,
         "messages": [
             {"role": "system", "content": system_prompt},
-            {"role": "user", "content": context}
+            {"role": "user", "content": user_content}
         ],
         "temperature": 0.2,
         "response_format": {
