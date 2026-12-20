@@ -1,6 +1,8 @@
 use arboard::Clipboard;
 use eframe::egui;
 use sentinel_core_types::{ActionKind, ActionPill, SpeechBubble};
+use std::process::Command;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -31,6 +33,9 @@ struct SentinelPalApp {
     last_active_window: Option<isize>,
     copied_action: Option<usize>,
     follow_up: String,
+    mic_sender: Sender<String>,
+    mic_receiver: Receiver<String>,
+    mic_running: bool,
 }
 
 impl SentinelPalApp {
@@ -62,6 +67,7 @@ impl SentinelPalApp {
     }
 
     fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+        let (mic_sender, mic_receiver) = channel();
         Self {
             bubble: Some(Self::demo_bubble()),
             bubble_open_at: Instant::now(),
@@ -75,7 +81,104 @@ impl SentinelPalApp {
             last_active_window: None,
             copied_action: None,
             follow_up: String::new(),
+            mic_sender,
+            mic_receiver,
+            mic_running: false,
         }
+    }
+
+    #[cfg(windows)]
+    fn speak(text: &str) {
+        let safe = text.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Speech; $s=New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.Speak('{}')",
+            safe
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .spawn();
+    }
+
+    #[cfg(not(windows))]
+    fn speak(_text: &str) {}
+
+    fn start_microphone(&mut self) {
+        if self.mic_running {
+            return;
+        }
+        self.mic_running = true;
+        let sender = self.mic_sender.clone();
+        std::thread::spawn(move || {
+            #[cfg(windows)]
+            {
+                let script = concat!(
+                    "Add-Type -AssemblyName System.Speech;",
+                    "$r=New-Object System.Speech.Recognition.SpeechRecognitionEngine;",
+                    "$r.SetInputToDefaultAudioDevice();",
+                    "$g=$r.CreateDictationGrammar();",
+                    "$r.LoadGrammar($g);",
+                    "$x=$r.Recognize();",
+                    "if($x){[Console]::Out.Write($x.Text)}"
+                );
+                let output = Command::new("powershell")
+                    .args(["-NoProfile", "-STA", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                    .output();
+                if let Ok(output) = output {
+                    if output.status.success() {
+                        let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                        let _ = sender.send(text);
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = sender.send("Microphone speech recognition is not available on this platform.".to_string());
+            }
+        });
+    }
+
+    fn execute_instruction(&mut self, ctx: &egui::Context, instruction: &str) -> String {
+        let lower = instruction.to_ascii_lowercase();
+        let response = if lower.contains("minimize") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            "Minimized.".to_string()
+        } else if lower.contains("restore") || lower.contains("show") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            "Restored.".to_string()
+        } else if lower.contains("move") && lower.contains("left") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(24.0, 24.0)));
+            "Moved to the left.".to_string()
+        } else if lower.contains("move") && lower.contains("right") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(1000.0, 24.0)));
+            "Moved to the right.".to_string()
+        } else if lower.contains("top") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(400.0, 24.0)));
+            "Moved to the top.".to_string()
+        } else if lower.contains("bottom") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(400.0, 700.0)));
+            "Moved to the bottom.".to_string()
+        } else if lower.contains("center") {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(500.0, 300.0)));
+            "Centered.".to_string()
+        } else if lower.contains("pin") {
+            self.pinned = true;
+            "Pinned.".to_string()
+        } else if lower.contains("unpin") {
+            self.pinned = false;
+            "Unpinned.".to_string()
+        } else if lower.contains("help") {
+            "Try: minimize, restore, move left/right/top/bottom/center, pin, or unpin.".to_string()
+        } else {
+            format!("I heard: {}. Basic instructions are available; say help for examples.", instruction)
+        };
+
+        if let Some(bubble) = &mut self.bubble {
+            bubble.diagnosis = response.clone();
+        }
+        self.state = CompanionState::Speaking;
+        self.phase_until = Instant::now() + Duration::from_secs(4);
+        Self::speak(&response);
+        response
     }
 
     fn paint_avatar(&self, ui: &mut egui::Ui) {
@@ -123,6 +226,13 @@ impl SentinelPalApp {
 impl eframe::App for SentinelPalApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
+        if let Some(text) = self.mic_receiver.try_iter().last() {
+            self.mic_running = false;
+            if !text.is_empty() {
+                self.follow_up = text.clone();
+                self.execute_instruction(ctx, &text);
+            }
+        }
 
         if now >= self.phase_until {
             self.state = match self.state {
@@ -184,6 +294,27 @@ impl eframe::App for SentinelPalApp {
 
         let panel_frame = egui::Frame::none().fill(egui::Color32::TRANSPARENT);
         egui::CentralPanel::default().frame(panel_frame).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let drag_width = (ui.available_width() - 58.0).max(80.0);
+                let (drag_rect, drag_response) =
+                    ui.allocate_exact_size(egui::vec2(drag_width, 24.0), egui::Sense::drag());
+                ui.painter().text(
+                    drag_rect.left_top() + egui::vec2(8.0, 4.0),
+                    egui::Align2::LEFT_TOP,
+                    "SentinelPal",
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::from_gray(220),
+                );
+                if drag_response.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+                if ui.small_button("_").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                if ui.small_button("x").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
             ui.with_layout(egui::Layout::left_to_right(egui::Align::BOTTOM), |ui| {
                 ui.add_enabled_ui(true, |ui| self.paint_avatar(ui));
 
@@ -245,10 +376,16 @@ impl eframe::App for SentinelPalApp {
                                     || (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                                 {
                                     if !self.follow_up.trim().is_empty() {
-                                        self.state = CompanionState::Thinking;
-                                        self.phase_until = now + Duration::from_secs(3);
+                                        let instruction = self.follow_up.clone();
+                                        self.execute_instruction(ctx, &instruction);
                                         self.follow_up.clear();
                                     }
+                                }
+                                if ui
+                                    .button(if self.mic_running { "Listening..." } else { "Mic" })
+                                    .clicked()
+                                {
+                                    self.start_microphone();
                                 }
                             });
                         });

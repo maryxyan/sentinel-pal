@@ -45,6 +45,14 @@ the active window. Its companion state cycles between watching and speaking inst
 of remaining permanently idle; if the bubble closes or collapses, it reopens after
 a short inactive period.
 
+## User interaction
+
+The undecorated window exposes a drag title bar, minimize and close controls.
+Users can type basic instructions in the follow-up field, including `help`,
+`minimize`, `restore`, `move left/right/top/bottom/center`, `pin`, and `unpin`.
+On Windows, the Mic button uses the local Windows Speech Recognition engine when
+available, and responses can be spoken through Windows Speech Synthesis.
+
 ## Phase 5 hardening and packaging
 
 Sensitive-window blocking is available from `sentinel-sysadmin-engine`
