@@ -1,5 +1,5 @@
-use anyhow::{Context, bail};
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use anyhow::{bail, Context};
+use reqwest::header::{HeaderValue, AUTHORIZATION};
 use sentinel_core_types::{ActionKind, ActionPill, ContextKind, SpeechBubble};
 use sentinel_sysadmin_engine::{is_mutating_command, triage_prompt};
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,16 @@ struct ChatMessage {
 }
 
 #[derive(Debug, Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelInfo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelInfo {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct ModelResponse {
     diagnosis: String,
     confidence: f32,
@@ -64,13 +74,22 @@ fn chat_endpoint(base_url: &str) -> String {
     let base = base_url.trim_end_matches('/');
     if base.ends_with("/chat/completions") {
         base.to_string()
+    } else if base.ends_with("/openai") {
+        format!("{base}/chat/completions")
     } else {
         format!("{}/chat/completions", v1_base(base))
     }
 }
 
 fn models_endpoint(base_url: &str) -> String {
-    format!("{}/models", v1_base(base_url))
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/openai") {
+        format!("{base}/models")
+    } else if base.ends_with("/models") {
+        base.to_string()
+    } else {
+        format!("{}/models", v1_base(base))
+    }
 }
 
 fn json_schema() -> Value {
@@ -130,9 +149,37 @@ pub async fn health_check(config: &ModelConfig) -> anyhow::Result<()> {
     let response = client.get(models_endpoint(&config.base_url)).send().await?;
     let status = response.status();
     if !status.is_success() {
-        bail!("model endpoint returned {status}: {}", response.text().await.unwrap_or_default());
+        bail!(
+            "model endpoint returned {status}: {}",
+            response.text().await.unwrap_or_default()
+        );
     }
     Ok(())
+}
+
+pub async fn list_models(config: &ModelConfig) -> anyhow::Result<Vec<String>> {
+    let client = authenticated_client(config)?;
+    let response = client.get(models_endpoint(&config.base_url)).send().await?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!(
+            "model endpoint returned {status}: {}",
+            response.text().await.unwrap_or_default()
+        );
+    }
+    let response: ModelsResponse = response
+        .json()
+        .await
+        .context("invalid models response")?;
+    let mut models: Vec<String> = response
+        .data
+        .into_iter()
+        .map(|model| model.id)
+        .filter(|model| !model.trim().is_empty())
+        .collect();
+    models.sort();
+    models.dedup();
+    Ok(models)
 }
 
 pub async fn triage(
@@ -192,16 +239,22 @@ pub async fn triage_with_evidence(
         .context("failed to call OpenAI-compatible model endpoint")?;
     let status = response.status();
     if !status.is_success() {
-        bail!("model endpoint returned {status}: {}", response.text().await.unwrap_or_default());
+        bail!(
+            "model endpoint returned {status}: {}",
+            response.text().await.unwrap_or_default()
+        );
     }
-    let response: ChatResponse = response.json().await.context("invalid chat completions response")?;
+    let response: ChatResponse = response
+        .json()
+        .await
+        .context("invalid chat completions response")?;
     let content = response
         .choices
         .first()
         .map(|choice| choice.message.content.as_str())
         .context("chat completions response contained no choices")?;
-    let mut model_response: ModelResponse =
-        serde_json::from_str(extract_json(content)).context("model did not return valid SentinelPal JSON")?;
+    let mut model_response: ModelResponse = serde_json::from_str(extract_json(content))
+        .context("model did not return valid SentinelPal JSON")?;
 
     for action in &mut model_response.actions {
         if action.kind == ActionKind::CopyCommand {
@@ -218,14 +271,89 @@ pub async fn triage_with_evidence(
     })
 }
 
+pub async fn chat(
+    config: &ModelConfig,
+    system_prompt: &str,
+    history: &[(&str, &str)],
+    route: ModelRoute,
+) -> anyhow::Result<String> {
+    let model = match route {
+        ModelRoute::Fast => &config.fast_model,
+        ModelRoute::Deep => &config.deep_model,
+    };
+    chat_with_model(config, system_prompt, history, model).await
+}
+
+pub async fn chat_with_model(
+    config: &ModelConfig,
+    system_prompt: &str,
+    history: &[(&str, &str)],
+    model: &str,
+) -> anyhow::Result<String> {
+    if model.trim().is_empty() {
+        bail!("chat model must not be empty");
+    }
+    let mut messages = vec![json!({"role": "system", "content": system_prompt})];
+    messages.extend(history.iter().map(|(role, content)| {
+        let api_role = if *role == "You" { "user" } else { "assistant" };
+        json!({"role": api_role, "content": content})
+    }));
+    let request = json!({
+        "model": model,
+        "messages": messages,
+        "temperature": 0.2
+    });
+    let client = authenticated_client(config)?;
+    let response = client
+        .post(chat_endpoint(&config.base_url))
+        .json(&request)
+        .send()
+        .await
+        .context("failed to call OpenAI-compatible model endpoint")?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!(
+            "model endpoint returned {status}: {}",
+            response.text().await.unwrap_or_default()
+        );
+    }
+    let response: ChatResponse = response
+        .json()
+        .await
+        .context("invalid chat completions response")?;
+    response
+        .choices
+        .first()
+        .map(|choice| choice.message.content.trim().to_string())
+        .context("chat completions response contained no choices")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn builds_v1_endpoints() {
-        assert_eq!(chat_endpoint("http://localhost:11434/v1"), "http://localhost:11434/v1/chat/completions");
-        assert_eq!(chat_endpoint("http://localhost:11434"), "http://localhost:11434/v1/chat/completions");
+        assert_eq!(
+            chat_endpoint("http://localhost:11434/v1"),
+            "http://localhost:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            chat_endpoint("http://localhost:11434"),
+            "http://localhost:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn builds_gemini_openai_compatible_endpoints() {
+        assert_eq!(
+            chat_endpoint("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            models_endpoint("https://generativelanguage.googleapis.com/v1beta/openai"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        );
     }
 
     #[test]

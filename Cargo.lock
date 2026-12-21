@@ -4299,6 +4299,10 @@ dependencies = [
  "arboard",
  "eframe",
  "sentinel-core-types",
+ "sentinel-llm-client",
+ "serde",
+ "serde_json",
+ "tokio",
  "tray-icon",
 ]
 

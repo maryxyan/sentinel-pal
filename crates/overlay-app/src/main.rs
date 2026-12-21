@@ -1,10 +1,15 @@
 use arboard::Clipboard;
 use eframe::egui;
 use sentinel_core_types::{ActionKind, ActionPill, SpeechBubble};
-use std::process::Command;
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::{Duration, Instant};
+use sentinel_llm_client::{chat, chat_with_model, list_models, ModelConfig, ModelRoute};
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+mod settings;
+
+use settings::{Language, Settings, Theme};
 
 #[cfg(windows)]
 mod tray;
@@ -19,6 +24,12 @@ enum CompanionState {
     Watching,
     Thinking,
     Speaking,
+}
+
+#[derive(Clone)]
+struct ChatMessage {
+    role: &'static str,
+    text: String,
 }
 
 struct SentinelPalApp {
@@ -42,10 +53,101 @@ struct SentinelPalApp {
     watchlist: Vec<String>,
     sidecar_open: bool,
     fast_model: bool,
+    chat_model: String,
+    available_models: Vec<String>,
+    model_status: String,
+    model_sender: Sender<Result<Vec<String>, String>>,
+    model_receiver: Receiver<Result<Vec<String>, String>>,
     digest_open: bool,
+    chat_open: bool,
+    chat_messages: Vec<ChatMessage>,
+    context_pins: Vec<String>,
+    attachments: Vec<String>,
+    chat_sender: Sender<Result<String, String>>,
+    chat_receiver: Receiver<Result<String, String>>,
+    chat_pending: bool,
+    mute_voice: bool,
+    settings_open: bool,
+    settings: Settings,
+    settings_status: String,
+    previous_target: Option<isize>,
 }
 
 impl SentinelPalApp {
+    fn model_config_for(settings: &Settings) -> ModelConfig {
+        let api_key = std::env::var("SENTINELPAL_API_KEY")
+            .ok()
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| {
+                std::env::var("GEMINI_API_KEY")
+                    .ok()
+                    .filter(|key| !key.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("GOOGLE_API_KEY")
+                    .ok()
+                    .filter(|key| !key.trim().is_empty())
+            });
+        let default = ModelConfig {
+            base_url: std::env::var("SENTINELPAL_BASE_URL")
+                .unwrap_or_else(|_| {
+                    if api_key.is_some()
+                        && (std::env::var("GEMINI_API_KEY").is_ok()
+                            || std::env::var("GOOGLE_API_KEY").is_ok())
+                    {
+                        "https://generativelanguage.googleapis.com/v1beta/openai/".into()
+                    } else {
+                        "http://localhost:11434/v1".into()
+                    }
+                }),
+            api_key: api_key.clone(),
+            fast_model: std::env::var("SENTINELPAL_FAST_MODEL")
+                .unwrap_or_else(|_| {
+                    if api_key.is_some()
+                        && (std::env::var("GEMINI_API_KEY").is_ok()
+                            || std::env::var("GOOGLE_API_KEY").is_ok())
+                    {
+                        "gemini-2.5-flash".into()
+                    } else {
+                        "qwen2-vl:7b".into()
+                    }
+                }),
+            deep_model: std::env::var("SENTINELPAL_DEEP_MODEL")
+                .unwrap_or_else(|_| "llama3.3:70b".into()),
+        };
+        ModelConfig {
+            base_url: if settings.api_base_url.trim().is_empty() {
+                default.base_url
+            } else {
+                settings.api_base_url.clone()
+            },
+            api_key: default.api_key,
+            fast_model: if settings.ai_model.trim().is_empty() {
+                default.fast_model
+            } else {
+                settings.ai_model.clone()
+            },
+            deep_model: default.deep_model,
+        }
+    }
+
+    fn refresh_models(&mut self) {
+        self.model_status = "Loading models...".into();
+        let sender = self.model_sender.clone();
+        let config = Self::model_config_for(&self.settings);
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = sender.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let result = runtime.block_on(list_models(&config));
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+        });
+    }
+
     fn tutorial_complete_path() -> PathBuf {
         let base = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("APPDATA"))
@@ -95,8 +197,16 @@ impl SentinelPalApp {
         }
     }
 
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = Settings::load();
+        Self::apply_theme(&cc.egui_ctx, settings.theme);
         let (mic_sender, mic_receiver) = channel();
+        let (chat_sender, chat_receiver) = channel();
+        let (model_sender, model_receiver) = channel();
+        let chat_model = std::env::var("SENTINELPAL_CHAT_MODEL")
+            .ok()
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| settings.ai_model.clone());
         Self {
             bubble: Some(Self::demo_bubble()),
             bubble_open_at: Instant::now(),
@@ -118,8 +228,45 @@ impl SentinelPalApp {
             watchlist: Vec::new(),
             sidecar_open: false,
             fast_model: true,
+            chat_model,
+            available_models: Vec::new(),
+            model_status: "Models are loaded from the configured API.".into(),
+            model_sender,
+            model_receiver,
             digest_open: false,
+            chat_open: false,
+            chat_messages: vec![ChatMessage {
+                role: "Assistant",
+                text: "The SSH session appears to be healthy; first verify DNS and the listening socket.".into(),
+            }],
+            context_pins: vec![
+                "Window: prod-mail-02".into(),
+                "Selection: 42 lines".into(),
+                "Screenshot".into(),
+            ],
+            attachments: Vec::new(),
+            chat_sender,
+            chat_receiver,
+            chat_pending: false,
+            mute_voice: settings.mute_voice,
+            settings_open: false,
+            settings_status: String::new(),
+            settings,
+            previous_target: None,
         }
+    }
+
+    fn apply_theme(ctx: &egui::Context, theme: Theme) {
+        let mut visuals = match theme {
+            Theme::Dark => egui::Visuals::dark(),
+            Theme::Light | Theme::System => egui::Visuals::light(),
+        };
+        if theme != Theme::Dark {
+            visuals.extreme_bg_color = egui::Color32::from_rgb(250, 252, 255);
+            visuals.window_fill = egui::Color32::from_rgba_unmultiplied(250, 252, 255, 242);
+            visuals.panel_fill = egui::Color32::from_rgba_unmultiplied(250, 252, 255, 242);
+        }
+        ctx.set_visuals(visuals);
     }
 
     #[cfg(windows)]
@@ -130,7 +277,14 @@ impl SentinelPalApp {
             safe
         );
         let _ = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
             .spawn();
     }
 
@@ -156,7 +310,15 @@ impl SentinelPalApp {
                     "if($x){[Console]::Out.Write($x.Text)}"
                 );
                 let output = Command::new("powershell")
-                    .args(["-NoProfile", "-STA", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                    .args([
+                        "-NoProfile",
+                        "-STA",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        script,
+                    ])
                     .output();
                 if let Ok(output) = output {
                     if output.status.success() {
@@ -167,7 +329,9 @@ impl SentinelPalApp {
             }
             #[cfg(not(windows))]
             {
-                let _ = sender.send("Microphone speech recognition is not available on this platform.".to_string());
+                let _ = sender.send(
+                    "Microphone speech recognition is not available on this platform.".to_string(),
+                );
             }
         });
     }
@@ -184,16 +348,24 @@ impl SentinelPalApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(24.0, 24.0)));
             "Moved to the left.".to_string()
         } else if lower.contains("move") && lower.contains("right") {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(1000.0, 24.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                1000.0, 24.0,
+            )));
             "Moved to the right.".to_string()
         } else if lower.contains("top") {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(400.0, 24.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                400.0, 24.0,
+            )));
             "Moved to the top.".to_string()
         } else if lower.contains("bottom") {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(400.0, 700.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                400.0, 700.0,
+            )));
             "Moved to the bottom.".to_string()
         } else if lower.contains("center") {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(500.0, 300.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                500.0, 300.0,
+            )));
             "Centered.".to_string()
         } else if lower.contains("pin") {
             self.pinned = true;
@@ -204,7 +376,10 @@ impl SentinelPalApp {
         } else if lower.contains("help") {
             "Try: minimize, restore, move left/right/top/bottom/center, pin, or unpin.".to_string()
         } else {
-            format!("I heard: {}. Basic instructions are available; say help for examples.", instruction)
+            format!(
+                "I heard: {}. Basic instructions are available; say help for examples.",
+                instruction
+            )
         };
 
         if let Some(bubble) = &mut self.bubble {
@@ -212,40 +387,98 @@ impl SentinelPalApp {
         }
         self.state = CompanionState::Speaking;
         self.phase_until = Instant::now() + Duration::from_secs(4);
-        Self::speak(&response);
+        if !self.mute_voice {
+            Self::speak(&response);
+        }
         response
     }
 
     fn paint_avatar(&self, ui: &mut egui::Ui) {
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(96.0, 112.0), egui::Sense::hover());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(150.0, 178.0), egui::Sense::hover());
         let painter = ui.painter();
-        let center = rect.center();
-        let head = egui::Rect::from_center_size(center + egui::vec2(0.0, -14.0), egui::vec2(76.0, 76.0));
-        painter.circle_filled(head.center(), 38.0, egui::Color32::from_rgb(90, 160, 220));
-        painter.circle_filled(head.center() + egui::vec2(0.0, 4.0), 31.0, egui::Color32::from_rgb(235, 205, 170));
+        let center = rect.center() + egui::vec2(0.0, -12.0);
 
-        let pointer = response.hover_pos().unwrap_or(head.center());
-        let raw_gaze = (pointer - head.center()) / 8.0;
-        let gaze = egui::vec2(
-            raw_gaze.x.clamp(-3.0, 3.0),
-            raw_gaze.y.clamp(-3.0, 3.0),
+        painter.circle_filled(
+            center + egui::vec2(0.0, 13.0),
+            68.0,
+            egui::Color32::from_rgba_unmultiplied(91, 111, 255, 22),
         );
+        painter.circle_filled(center, 58.0, egui::Color32::from_rgb(224, 231, 246));
+        painter.circle_stroke(
+            center,
+            58.0,
+            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(75, 91, 255)),
+        );
+        painter.circle_filled(
+            center + egui::vec2(0.0, 2.0),
+            49.0,
+            egui::Color32::from_rgb(246, 249, 255),
+        );
+        painter.circle_filled(
+            center + egui::vec2(0.0, 7.0),
+            39.0,
+            egui::Color32::from_rgb(24, 28, 46),
+        );
+
+        let pointer = response.hover_pos().unwrap_or(center);
+        let raw_gaze = (pointer - center) / 18.0;
+        let gaze = egui::vec2(raw_gaze.x.clamp(-3.0, 3.0), raw_gaze.y.clamp(-2.0, 2.0));
         for x in [-16.0, 16.0] {
-            painter.circle_filled(head.center() + egui::vec2(x, -8.0) + gaze, 5.0, egui::Color32::WHITE);
-            painter.circle_filled(head.center() + egui::vec2(x, -8.0) + gaze, 2.0, egui::Color32::BLACK);
+            painter.circle_filled(
+                center + egui::vec2(x, 1.0) + gaze,
+                5.0,
+                egui::Color32::from_rgb(105, 224, 255),
+            );
+            painter.circle_filled(
+                center + egui::vec2(x, 1.0) + gaze,
+                2.0,
+                egui::Color32::from_rgb(245, 249, 255),
+            );
         }
 
-        let status = match self.state {
-            CompanionState::Watching => ("WATCH", egui::Color32::from_rgb(80, 220, 120)),
-            CompanionState::Thinking => ("THINK", egui::Color32::from_rgb(240, 190, 70)),
-            CompanionState::Speaking => ("SPEAK", egui::Color32::from_rgb(90, 160, 220)),
+        painter.line_segment(
+            [
+                center + egui::vec2(-8.0, 24.0),
+                center + egui::vec2(8.0, 24.0),
+            ],
+            egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(105, 224, 255)),
+        );
+
+        for x in [-51.0, 51.0] {
+            painter.circle_filled(
+                center + egui::vec2(x, -8.0),
+                10.0,
+                egui::Color32::from_rgb(230, 235, 246),
+            );
+            painter.circle_stroke(
+                center + egui::vec2(x, -8.0),
+                10.0,
+                egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(91, 111, 255)),
+            );
+        }
+
+        let accent = match self.state {
+            CompanionState::Watching => egui::Color32::from_rgb(57, 204, 142),
+            CompanionState::Thinking => egui::Color32::from_rgb(255, 184, 77),
+            CompanionState::Speaking => egui::Color32::from_rgb(75, 91, 255),
         };
+        let status = match self.state {
+            CompanionState::Watching => "WATCHING",
+            CompanionState::Thinking => "THINKING",
+            CompanionState::Speaking => "SPEAKING",
+        };
+        painter.circle_filled(
+            egui::pos2(rect.center().x - 5.0, rect.bottom() - 8.0),
+            4.0,
+            accent,
+        );
         painter.text(
-            egui::pos2(head.center().x, rect.bottom() - 3.0),
-            egui::Align2::CENTER_BOTTOM,
-            status.0,
+            egui::pos2(rect.center().x + 3.0, rect.bottom() - 8.0),
+            egui::Align2::LEFT_CENTER,
+            status,
             egui::FontId::proportional(10.0),
-            status.1,
+            egui::Color32::from_rgb(52, 58, 78),
         );
     }
 
@@ -256,17 +489,229 @@ impl SentinelPalApp {
             false
         }
     }
+
+    fn send_chat(&mut self, prompt: String) {
+        if self.chat_pending {
+            return;
+        }
+        self.chat_pending = true;
+        let mut history: Vec<(String, String)> = self
+            .chat_messages
+            .iter()
+            .filter(|message| message.role != "Assistant" || message.text != "Thinking...")
+            .map(|message| (message.role.to_string(), message.text.clone()))
+            .collect();
+        if history
+            .last()
+            .map(|(role, content)| role != "You" || content != &prompt)
+            .unwrap_or(true)
+        {
+            history.push(("You".to_string(), prompt));
+        }
+        self.chat_messages.push(ChatMessage {
+            role: "Assistant",
+            text: "Thinking...".into(),
+        });
+        let sender = self.chat_sender.clone();
+        let fast = self.fast_model;
+        let chat_model = self.chat_model.trim().to_string();
+        let config = Self::model_config_for(&self.settings);
+        let language = self.settings.language.prompt_name().to_string();
+        let prompt_context = self.settings.prompt_context();
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    let _ = sender.send(Err(error.to_string()));
+                    return;
+                }
+            };
+            let mut system = format!(
+                "You are SentinelPal, a concise sysadmin assistant. Respond in {language}. Keep spoken summaries to 1-2 sentences and put commands or drafts in the visual response."
+            );
+            if !prompt_context.trim().is_empty() {
+                system.push_str("\n\nUse the following local configuration and knowledge as context:\n");
+                system.push_str(&prompt_context);
+            }
+            let route = if fast {
+                ModelRoute::Fast
+            } else {
+                ModelRoute::Deep
+            };
+            let history_refs: Vec<(&str, &str)> = history
+                .iter()
+                .map(|(role, content)| (role.as_str(), content.as_str()))
+                .collect();
+            let result = if chat_model.is_empty() {
+                runtime.block_on(chat(&config, &system, &history_refs, route))
+            } else {
+                runtime.block_on(chat_with_model(
+                    &config,
+                    &system,
+                    &history_refs,
+                    &chat_model,
+                ))
+            };
+            let _ = sender.send(result.map_err(|error| error.to_string()));
+        });
+    }
+
+    fn paste_now(&mut self, payload: &str) -> bool {
+        if !self.copy_text(payload) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            if let Some(target) = self.previous_target {
+                let restore_script = format!(
+                    "Add-Type @'\nusing System;\nusing System.Runtime.InteropServices;\npublic class SentinelFocus {{ [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd); }}\n'@; [SentinelFocus]::SetForegroundWindow([IntPtr]({target}))"
+                );
+                let _ = Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        &restore_script,
+                    ])
+                    .status();
+            }
+            let terminal = std::env::var("SENTINELPAL_TARGET_PROCESS")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let keys = if ["windowsterminal", "putty", "wezterm-gui"]
+                .iter()
+                .any(|name| terminal.contains(name))
+            {
+                "^+v"
+            } else {
+                "^v"
+            };
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('{}')",
+                keys
+            );
+            Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    &script,
+                ])
+                .status()
+                .is_ok()
+        }
+        #[cfg(not(windows))]
+        {
+            let terminal = std::env::var("SENTINELPAL_TARGET_PROCESS")
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let is_terminal = [
+                "terminal",
+                "konsole",
+                "gnome",
+                "kitty",
+                "wezterm",
+                "alacritty",
+            ]
+            .iter()
+            .any(|name| terminal.contains(name));
+            let wtype_args = if is_terminal {
+                vec![
+                    "-M", "ctrl", "-M", "shift", "-P", "v", "-m", "shift", "-m", "ctrl",
+                ]
+            } else {
+                vec!["-M", "ctrl", "-P", "v", "-m", "ctrl"]
+            };
+            let status = if Command::new("wtype").args(wtype_args).status().is_ok() {
+                true
+            } else if is_terminal {
+                Command::new("ydotool")
+                    .args(["key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"])
+                    .status()
+                    .is_ok()
+            } else {
+                Command::new("ydotool")
+                    .args(["key", "29:1", "47:1", "47:0", "29:0"])
+                    .status()
+                    .is_ok()
+            };
+            status
+        }
+    }
 }
 
 impl eframe::App for SentinelPalApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
+        if let Some(result) = self.model_receiver.try_iter().last() {
+            match result {
+                Ok(models) => {
+                    self.available_models = models;
+                    self.model_status = format!(
+                        "{} model{} available",
+                        self.available_models.len(),
+                        if self.available_models.len() == 1 { "" } else { "s" }
+                    );
+                }
+                Err(error) => {
+                    self.model_status = format!("Model discovery failed: {error}");
+                }
+            }
+        }
+        if let Some(result) = self.chat_receiver.try_iter().last() {
+            self.chat_pending = false;
+            self.chat_messages
+                .retain(|message| message.role != "Assistant" || message.text != "Thinking...");
+            match result {
+                Ok(text) => {
+                    self.chat_messages.push(ChatMessage {
+                        role: "Assistant",
+                        text,
+                    });
+                }
+                Err(error) => {
+                    self.chat_messages.push(ChatMessage {
+                        role: "Assistant",
+                        text: format!("Model request failed: {error}"),
+                    });
+                }
+            }
+        }
         if let Some(text) = self.mic_receiver.try_iter().last() {
             self.mic_running = false;
             if !text.is_empty() {
                 self.follow_up = text.clone();
                 self.execute_instruction(ctx, &text);
             }
+        }
+        let ctrl_v = ctx.input(|input| input.modifiers.ctrl && input.key_pressed(egui::Key::V));
+        if ctrl_v {
+            if let Ok(mut clipboard) = Clipboard::new() {
+                if let Ok(image) = clipboard.get_image() {
+                    self.attachments
+                        .push(format!("Clipboard image {}×{}", image.width, image.height));
+                } else if let Ok(text) = clipboard.get_text() {
+                    if !text.trim().is_empty() {
+                        self.attachments.push(format!("Clipboard text: {}", text));
+                    }
+                }
+            }
+        }
+        let dropped_files: Vec<String> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.as_ref())
+                .map(|path| path.display().to_string())
+                .collect()
+        });
+        for path in dropped_files {
+            self.attachments.push(format!("File: {path}"));
         }
 
         if now >= self.phase_until {
@@ -284,13 +729,16 @@ impl eframe::App for SentinelPalApp {
         }
 
         if self.state == CompanionState::Watching
-            && self.watching_until.is_some_and(|until| Instant::now() >= until)
+            && self
+                .watching_until
+                .is_some_and(|until| Instant::now() >= until)
         {
             self.watching_until = None;
         }
         if let Some(_) = self.bubble.as_ref() {
             if !self.tutorial_open
                 && !self.pinned
+                && !self.chat_open
                 && !self.bubble_hovered
                 && self.bubble_open_at.elapsed() >= Duration::from_secs(12)
             {
@@ -318,11 +766,11 @@ impl eframe::App for SentinelPalApp {
         if now.duration_since(self.last_window_poll) >= Duration::from_millis(250) {
             self.last_window_poll = now;
             if let Some((window, rect)) = windows_active::foreground_window_rect("SentinelPal") {
+                self.previous_target = Some(window);
                 if self.last_active_window != Some(window) {
                     self.last_active_window = Some(window);
-                    let overlay_width = 560.0_f32;
-                    let x = (rect.right as f32 - overlay_width - 24.0)
-                        .max(rect.left as f32 + 24.0);
+                    let overlay_width = 960.0_f32;
+                    let x = (rect.right as f32 - overlay_width - 24.0).max(rect.left as f32 + 24.0);
                     let y = (rect.top as f32 + 24.0).max(0.0);
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(x, y)));
                 }
@@ -338,17 +786,20 @@ impl eframe::App for SentinelPalApp {
                 ui.painter().text(
                     drag_rect.left_top() + egui::vec2(8.0, 4.0),
                     egui::Align2::LEFT_TOP,
-                    "SentinelPal",
-                    egui::FontId::proportional(13.0),
-                    egui::Color32::from_gray(220),
+                    "SENTINELPAL",
+                    egui::FontId::proportional(12.0),
+                    egui::Color32::from_rgb(52, 58, 78),
                 );
                 if drag_response.drag_started() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
-                if ui.small_button("_").clicked() {
+                if ui.small_button("—").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
                 }
-                if ui.small_button("x").clicked() {
+                if ui.small_button("⚙").clicked() {
+                    self.settings_open = !self.settings_open;
+                }
+                if ui.small_button("×").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
@@ -356,17 +807,17 @@ impl eframe::App for SentinelPalApp {
                 ui.add_enabled_ui(true, |ui| self.paint_avatar(ui));
 
                 if let Some(bubble) = self.bubble.clone() {
-                    let bubble_width = 410.0_f32;
+                    let bubble_width = if self.chat_open { 700.0_f32 } else { 520.0_f32 };
                     egui::Frame::popup(ui.style())
-                        .fill(egui::Color32::from_rgba_unmultiplied(28, 32, 38, 238))
-                        .rounding(12.0)
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_gray(95)))
+                        .fill(egui::Color32::from_rgba_unmultiplied(250, 252, 255, 248))
+                        .rounding(16.0)
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(164, 176, 231)))
                         .show(ui, |ui| {
                             ui.set_width(bubble_width);
                             self.bubble_hovered = ui.ui_contains_pointer();
 
                             ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("SSH TRIAGE").strong().small().color(egui::Color32::from_rgb(110, 190, 255)));
+                                ui.label(egui::RichText::new("SSH TRIAGE").strong().small().color(egui::Color32::from_rgb(63, 78, 224)));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     if ui.small_button("x").clicked() {
                                         self.bubble = None;
@@ -377,13 +828,102 @@ impl eframe::App for SentinelPalApp {
                                     if ui.small_button(if self.pinned { "Unpin" } else { "Pin" }).clicked() {
                                         self.pinned = !self.pinned;
                                     }
+                                    if ui.small_button(if self.chat_open { "Close Chat" } else { "Chat" }).clicked() {
+                                        self.chat_open = !self.chat_open;
+                                    }
                                 });
                             });
+                            if self.chat_open {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label("Chat model:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.chat_model)
+                                            .hint_text("Blank: use Fast/Deep route")
+                                            .desired_width(220.0),
+                                    );
+                                    egui::ComboBox::from_id_salt("available_chat_models")
+                                        .selected_text("Choose discovered")
+                                        .show_ui(ui, |ui| {
+                                            let available_models = self.available_models.clone();
+                                            for model in available_models {
+                                                if ui.selectable_label(false, &model).clicked() {
+                                                    self.chat_model = model;
+                                                }
+                                            }
+                                        });
+                                    if ui.button("Refresh").clicked() {
+                                        self.refresh_models();
+                                    }
+                                });
+                                ui.label(
+                                    egui::RichText::new(&self.model_status)
+                                        .small()
+                                        .color(egui::Color32::from_rgb(102, 108, 130)),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut removed = None;
+                                    for (index, pin) in self.context_pins.iter().enumerate() {
+                                        egui::Frame::none()
+                                            .fill(egui::Color32::from_rgb(232, 236, 255))
+                                            .rounding(10.0)
+                                            .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(egui::RichText::new(pin).small().color(egui::Color32::from_rgb(54, 65, 154)));
+                                                    if ui.small_button("×").clicked() {
+                                                        removed = Some(index);
+                                                    }
+                                                });
+                                            });
+                                    }
+                                    if let Some(index) = removed {
+                                        self.context_pins.remove(index);
+                                    }
+                                    if ui.button("+ Pin").clicked() {
+                                        self.context_pins.push("Window: current context".into());
+                                    }
+                                    if ui.button("Refresh View").clicked() {
+                                        self.context_pins.push("View refreshed".into());
+                                    }
+                                });
+                                ui.separator();
+                                let chat_messages = self.chat_messages.clone();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("chat_thread")
+                                    .max_height(210.0)
+                                    .stick_to_bottom(true)
+                                    .show(ui, |ui| {
+                                        for message in &chat_messages {
+                                            let is_assistant = message.role == "Assistant";
+                                            egui::Frame::none()
+                                                .fill(if is_assistant {
+                                                    egui::Color32::from_rgb(243, 245, 252)
+                                                } else {
+                                                    egui::Color32::from_rgb(227, 233, 255)
+                                                })
+                                                .rounding(10.0)
+                                                .inner_margin(10.0)
+                                                .show(ui, |ui| {
+                                                    ui.set_max_width(bubble_width - 56.0);
+                                                    ui.label(egui::RichText::new(message.role).small().strong().color(egui::Color32::from_rgb(63, 78, 224)));
+                                                    ui.label(&message.text);
+                                                    if ui.small_button("Copy").clicked() {
+                                                        self.copy_text(&message.text);
+                                                    }
+                                                });
+                                            ui.add_space(6.0);
+                                        }
+                                    });
+                            }
                             ui.add_space(6.0);
-                            ui.label(&bubble.diagnosis);
-                            ui.label(egui::RichText::new(format!("Confidence {:.0}%", bubble.confidence * 100.0)).small());
+                            ui.label(egui::RichText::new(&bubble.diagnosis).color(egui::Color32::from_rgb(38, 43, 60)).size(15.0));
+                            ui.label(egui::RichText::new(format!("Confidence {:.0}%", bubble.confidence * 100.0)).small().color(egui::Color32::from_rgb(102, 108, 130)));
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut self.fast_model, "Fast model");
+                                if ui.checkbox(&mut self.mute_voice, "Mute voice").changed() {
+                                    self.settings.mute_voice = self.mute_voice;
+                                }
                                 if ui.button(if self.sidecar_open { "Close sidecar" } else { "Watchlist sidecar" }).clicked() {
                                     self.sidecar_open = !self.sidecar_open;
                                 }
@@ -392,9 +932,9 @@ impl eframe::App for SentinelPalApp {
                                 }
                             });
                             if self.fast_model {
-                                ui.label(egui::RichText::new("Fast route: lower estimated cost/latency").small());
+                                ui.label(egui::RichText::new("Fast route: lower estimated cost/latency").small().color(egui::Color32::from_rgb(102, 108, 130)));
                             } else {
-                                ui.label(egui::RichText::new("Deep route: explicit heavy-model analysis").small().color(egui::Color32::from_rgb(240,190,70)));
+                                ui.label(egui::RichText::new("Deep route: explicit heavy-model analysis").small().color(egui::Color32::from_rgb(196, 125, 25)));
                             }
                             ui.separator();
 
@@ -413,28 +953,75 @@ impl eframe::App for SentinelPalApp {
                                             self.copied_action = Some(index);
                                         }
                                     }
+                                    if ui.button("Paste Now").clicked() {
+                                        let _ = self.paste_now(&action.payload);
+                                    }
                                 }
                             });
 
                             ui.separator();
+                            if !self.attachments.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    let mut removed = None;
+                                    for (index, attachment) in self.attachments.iter().enumerate() {
+                                        if ui.small_button(format!("{attachment} ×")).clicked() {
+                                            removed = Some(index);
+                                        }
+                                    }
+                                    if let Some(index) = removed {
+                                        self.attachments.remove(index);
+                                    }
+                                });
+                                let attachment_note = if self.settings.share_attachments_with_ai {
+                                    "Attachments are included in AI requests"
+                                } else {
+                                    "Attachments stay local (enable sharing in Settings)"
+                                };
+                                ui.label(egui::RichText::new(attachment_note).small());
+                            }
                             ui.horizontal(|ui| {
                                 let response = ui.add(
                                     egui::TextEdit::singleline(&mut self.follow_up)
                                         .hint_text("Ask follow-up...")
                                         .desired_width(310.0),
                                 );
-                                if ui.button("Send").clicked()
-                                    || (response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                                if ui
+                                    .add_enabled(!self.chat_pending, egui::Button::new("Send"))
+                                    .clicked()
+                                    || (!self.chat_pending
+                                        && response.lost_focus()
+                                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                                 {
                                     if !self.follow_up.trim().is_empty() {
                                         let instruction = self.follow_up.clone();
-                                        self.execute_instruction(ctx, &instruction);
+                                        self.chat_messages.push(ChatMessage {
+                                            role: "You",
+                                            text: instruction.clone(),
+                                        });
+                                        if self.chat_open {
+                                            let mut prompt = instruction;
+                                            if !self.context_pins.is_empty() {
+                                                prompt.push_str("\n\nContext pins:\n");
+                                                prompt.push_str(&self.context_pins.join("\n"));
+                                            }
+                                            if self.settings.share_attachments_with_ai && !self.attachments.is_empty() {
+                                                prompt.push_str("\n\nAttachments:\n");
+                                                prompt.push_str(&self.attachments.join("\n"));
+                                            }
+                                            self.send_chat(prompt);
+                                        } else {
+                                            self.execute_instruction(ctx, &instruction);
+                                        }
                                         self.follow_up.clear();
                                     }
                                 }
-                                if ui
-                                    .button(if self.mic_running { "Listening..." } else { "Mic" })
-                                    .clicked()
+                                let mic_response = ui.button(if self.mic_running {
+                                    "Listening..."
+                                } else {
+                                    "Hold Mic (PTT)"
+                                });
+                                if mic_response.hovered()
+                                    && ctx.input(|input| input.pointer.primary_down())
                                 {
                                     self.start_microphone();
                                 }
@@ -470,6 +1057,114 @@ impl eframe::App for SentinelPalApp {
                 }
             });
         });
+
+        if self.settings_open {
+            let mut close = false;
+            let mut save = false;
+            let mut reset = false;
+            egui::Window::new("Settings")
+                .collapsible(false)
+                .resizable(false)
+                .default_width(430.0)
+                .default_pos([180.0, 70.0])
+                .show(ctx, |ui| {
+                    ui.heading("Appearance");
+                    ui.horizontal(|ui| {
+                        ui.label("Theme:");
+                        ui.radio_value(&mut self.settings.theme, Theme::Light, "Light");
+                        ui.radio_value(&mut self.settings.theme, Theme::Dark, "Dark");
+                        ui.radio_value(&mut self.settings.theme, Theme::System, "System");
+                    });
+
+                    ui.add_space(8.0);
+                    ui.heading("AI");
+                    ui.label("API base URL");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.api_base_url)
+                            .desired_width(390.0),
+                    );
+                    ui.label("Chat model");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.ai_model)
+                            .desired_width(390.0),
+                    );
+                    ui.label("Knowledge base folder (Markdown/text)");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.knowledge_base_folder)
+                            .desired_width(390.0),
+                    );
+                    ui.label("soul.md path");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.settings.soul_md_path)
+                            .desired_width(390.0),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Language:");
+                        egui::ComboBox::from_id_salt("settings_language")
+                            .selected_text(self.settings.language.label())
+                            .show_ui(ui, |ui| {
+                                for language in [
+                                    Language::English,
+                                    Language::Spanish,
+                                    Language::French,
+                                    Language::German,
+                                    Language::Japanese,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.settings.language,
+                                        language,
+                                        language.label(),
+                                    );
+                                }
+                            });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.heading("Privacy");
+                    ui.checkbox(
+                        &mut self.settings.share_attachments_with_ai,
+                        "Share attachments with AI requests",
+                    );
+                    ui.checkbox(
+                        &mut self.settings.persist_screenshots,
+                        "Persist screenshots (not recommended)",
+                    );
+                    ui.checkbox(&mut self.settings.mute_voice, "Mute voice output");
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Reset").clicked() {
+                            reset = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                    if !self.settings_status.is_empty() {
+                        ui.label(&self.settings_status);
+                    }
+                });
+            if save {
+                Self::apply_theme(ctx, self.settings.theme);
+                self.chat_model = self.settings.ai_model.clone();
+                self.mute_voice = self.settings.mute_voice;
+                self.settings_status = match self.settings.save() {
+                    Ok(()) => "Settings saved.".into(),
+                    Err(error) => format!("Could not save settings: {error}"),
+                };
+            }
+            if reset {
+                self.settings = Settings::default();
+                self.settings_status = "Defaults restored; choose Save to persist.".into();
+                Self::apply_theme(ctx, self.settings.theme);
+            }
+            if close {
+                self.settings_open = false;
+            }
+        }
 
         if self.tutorial_open {
             let steps = [
@@ -552,7 +1247,7 @@ fn main() -> eframe::Result {
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
-            .with_inner_size([560.0, 300.0]),
+            .with_inner_size([960.0, 620.0]),
         ..Default::default()
     };
     eframe::run_native(

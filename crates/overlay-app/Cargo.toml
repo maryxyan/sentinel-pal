@@ -8,6 +8,10 @@ license.workspace = true
 arboard.workspace = true
 eframe = "0.29"
 sentinel-core-types = { path = "../core-types" }
+sentinel-llm-client = { path = "../llm-client" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
